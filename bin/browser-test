@@ -1,0 +1,1300 @@
+#!/usr/bin/env node
+const child = require("child_process");
+const fs = require("fs");
+const http = require("http");
+const https = require("https");
+const os = require("os");
+const path = require("path");
+const zlib = require("zlib");
+
+const HOST = "127.0.0.1";
+const BASE_PORT = 9223;
+const PORT_SPAN = 1000;
+const START_TIMEOUT = Number(process.env.OPENCODE_BROWSER_TEST_START_TIMEOUT || 15) * 1000;
+const DEFAULT_TEMPLATE = "~/.local/share/browser-test/profile";
+const TEMPLATE_PROFILE = expandHome(process.env.OPENCODE_BROWSER_TEST_TEMPLATE_PROFILE || DEFAULT_TEMPLATE);
+const checkoutGuide = path.resolve(__dirname, "../browser-mcp-template/GENERATE.md");
+const TEMPLATE_GUIDE = fs.existsSync(checkoutGuide) ? checkoutGuide : expandHome("~/.local/share/browser-test/GENERATE.md");
+const TM_IDS = ["dhdgffkkebhmkfjojejmpbldmpobfkfo", "gcalenpjmijncebpfijmoaglllgpjagf"];
+const STYLUS_IDS = ["clngdbkpkpeebahjckkjfobafhncgmne"];
+const EXTENSIONS = {
+  Stylus: STYLUS_IDS,
+  Tampermonkey: TM_IDS,
+  "uBlock Origin Lite": ["ddkjiahejlhfcafbddmgiahcphecmpfh"],
+  Stylebot: ["oiaejidbmkiecgbjeifoejpgmdaleoha"],
+};
+const SETTING_LABELS = { 1: "allow", 2: "block", 3: "ask" };
+const USER_BLOCK_RE = /\/\/\s*==UserScript==[\s\S]*?\/\/\s*==\/UserScript==/;
+const LOCAL_VITE_RE = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/.*(__vite-plugin-monkey|\/src\/main\.js|\/@vite\/client|vite)/;
+
+function expandHome(value) {
+  return value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let worktree;
+function repoRoot() {
+  if (worktree) return worktree;
+  try {
+    worktree = child.execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).replace(/\r?\n$/, "");
+  } catch {
+    worktree = process.cwd();
+  }
+  return worktree;
+}
+
+function profileDir() {
+  const custom = process.env.OPENCODE_BROWSER_PROFILE_DIR;
+  return custom ? path.resolve(expandHome(custom)) : defaultProfile();
+}
+
+function defaultProfile() {
+  return path.join(repoRoot(), ".opencode", "browser-mcp-profile");
+}
+
+function validateProfilePath(profile, allowTemplate = false) {
+  const canonical = (value) => {
+    let current = path.resolve(value);
+    const missing = [];
+    for (;;) {
+      try {
+        fs.lstatSync(current);
+      } catch (error) {
+        if (error.code !== "ENOENT" || path.dirname(current) === current) throw error;
+        missing.unshift(path.basename(current));
+        current = path.dirname(current);
+        continue;
+      }
+      // A dangling symlink is not a missing directory; realpath must fail closed.
+      return path.join(fs.realpathSync(current), ...missing);
+    }
+  };
+  const normalize = (value) => process.platform === "win32" ? value.toLowerCase() : value;
+  const contains = (parent, value) => {
+    const relative = path.relative(normalize(parent), normalize(value));
+    return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+  };
+  const resolved = path.resolve(profile);
+  const target = canonical(resolved);
+  const root = path.parse(target).root;
+  const home = path.resolve(os.homedir());
+  const repo = path.resolve(repoRoot());
+  const personal = canonical(process.platform === "darwin" ? path.join(home, "Library/Application Support/Google/Chrome")
+    : process.platform === "win32" ? path.join(process.env.LOCALAPPDATA || path.join(home, "AppData/Local"), "Google/Chrome/User Data")
+    : path.join(process.env.XDG_CONFIG_HOME || path.join(home, ".config"), "google-chrome"));
+  if (contains(personal, target) || contains(target, personal)) {
+    throw new Error("Refusing to use the personal Chrome profile");
+  }
+  if ([root, canonical(home), canonical(repo)].some((protectedPath) => contains(target, protectedPath))) {
+    throw new Error(`Refusing unsafe browser profile path: ${resolved}`);
+  }
+  const anchor = contains(repo, resolved) ? repo : contains(home, resolved) ? home : path.parse(resolved).root;
+  if (normalize(target) !== normalize(path.resolve(canonical(anchor), path.relative(anchor, resolved)))) {
+    throw new Error(`Refusing symlinked browser profile path: ${resolved}`);
+  }
+  const template = canonical(TEMPLATE_PROFILE);
+  if ((contains(target, template) || contains(template, target)) &&
+      !(allowTemplate && normalize(target) === normalize(template))) {
+    throw new Error(`Refusing browser profile path overlapping the template: ${resolved}`);
+  }
+}
+
+function port() {
+  return process.env.OPENCODE_BROWSER_TEST_PORT ? Number(process.env.OPENCODE_BROWSER_TEST_PORT) : BASE_PORT + (zlib.crc32(Buffer.from(repoRoot())) % PORT_SPAN);
+}
+
+function browserUrl(number) {
+  return `http://${HOST}:${number}`;
+}
+
+function chromePath() {
+  if (process.env.OPENCODE_CHROME_PATH) {
+    const candidate = expandHome(process.env.OPENCODE_CHROME_PATH);
+    if (fs.existsSync(candidate)) return candidate;
+    throw new Error(`OPENCODE_CHROME_PATH does not exist: ${candidate}`);
+  }
+
+  const candidates = [];
+  if (process.platform === "darwin") {
+    candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    candidates.push(path.join(os.homedir(), "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+  } else if (process.platform === "win32") {
+    for (const root of [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA]) {
+      if (root) candidates.push(path.join(root, "Google", "Chrome", "Application", "chrome.exe"));
+    }
+  } else {
+    for (const name of ["google-chrome", "google-chrome-stable"]) {
+      const result = child.spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" });
+      if (result.status === 0 && result.stdout.trim()) candidates.push(result.stdout.trim());
+    }
+  }
+
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (found) return found;
+  throw new Error("Google Chrome not found. Set OPENCODE_CHROME_PATH to the system Chrome executable.");
+}
+
+function getJson(url, timeout = 1000) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { timeout }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => {
+        try {
+          resolve(JSON.parse(body));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error(`${url} timed out`)));
+    req.on("error", reject);
+  });
+}
+
+function getText(url, timeout = 5000) {
+  return new Promise((resolve, reject) => {
+    const client = url.startsWith("https:") ? https : http;
+    const req = client.get(url, { timeout }, (res) => {
+      if (res.statusCode < 200 || res.statusCode >= 400) {
+        res.resume();
+        reject(new Error(`${url} returned HTTP ${res.statusCode}`));
+        return;
+      }
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => resolve(body));
+    });
+    req.on("timeout", () => req.destroy(new Error(`${url} timed out`)));
+    req.on("error", reject);
+  });
+}
+
+function userscriptUrlRules(text) {
+  const match = text.match(USER_BLOCK_RE)?.[0] || "";
+  const values = (key) => [...match.matchAll(new RegExp(`^//\\s*@${key}\\s+(.+)$`, "gim"))].map((item) => item[1].trim()).filter(Boolean);
+  return { include: [...values("match"), ...values("include")], exclude: [...values("exclude"), ...values("exclude-match")] };
+}
+
+function globToRegex(pattern) {
+  return new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
+}
+
+function pageMatchesRules(url, rules) {
+  if (!url || !/^https?:/.test(url) || !rules.include.length) return false;
+  if (rules.exclude.some((pattern) => globToRegex(pattern).test(url))) return false;
+  return rules.include.some((pattern) => pattern === "<all_urls>" || globToRegex(pattern).test(url));
+}
+
+async function devtoolsAvailable(number) {
+  try {
+    await getJson(`${browserUrl(number)}/json/version`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function targets(number) {
+  try {
+    const data = await getJson(`${browserUrl(number)}/json/list`);
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
+function portFree(number) {
+  const net = require("net");
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once("error", () => resolve(false));
+    server.once("listening", () => server.close(() => resolve(true)));
+    server.listen(number, HOST);
+  });
+}
+
+function processRows() {
+  if (process.platform === "linux") {
+    let entries;
+    try { entries = fs.readdirSync("/proc"); } catch (error) { throw new Error(`Cannot establish process ownership: ${error.message}`, { cause: error }); }
+    return entries.filter((entry) => /^\d+$/.test(entry)).flatMap((entry) => {
+      try {
+        const command = fs.readFileSync(`/proc/${entry}/cmdline`, "utf8");
+        if (!command.endsWith("\0")) return [];
+        const executable = fs.readlinkSync(`/proc/${entry}/exe`);
+        return [[Number(entry), command.slice(0, -1).split("\0"), executable]];
+      } catch {
+        return [];
+      }
+    });
+  }
+  if (process.platform === "win32") {
+    try {
+      const out = child.execFileSync("pwsh.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"], { encoding: "utf8" });
+      const data = JSON.parse(out || "[]");
+      return (Array.isArray(data) ? data : [data]).map((item) => [Number(item.ProcessId || 0), item.CommandLine || ""]);
+    } catch (error) {
+      throw new Error(`Cannot establish Windows process ownership: ${error.message}`, { cause: error });
+    }
+  }
+  if (process.platform !== "darwin") throw new Error(`Cannot establish process ownership on ${process.platform}`);
+  try {
+    // Darwin KERN_PROCARGS2: native argc, executable path, NUL padding, then argc NUL-terminated arguments.
+    // https://github.com/apple-oss-distributions/adv_cmds/blob/main/ps/print.c
+    return JSON.parse(child.execFileSync("python3", ["-c", String.raw`
+import ctypes, errno, json, os, re, struct, subprocess, sys
+
+sys.excepthook = lambda kind, _, trace: print(kind.__name__, trace.tb_lineno, file=sys.stderr)
+libc = ctypes.CDLL(None, use_errno=True)
+libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+libc.sysctl.restype = ctypes.c_int
+libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+libproc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+libproc.proc_pidpath.restype = ctypes.c_int
+libproc.proc_name.argtypes = libproc.proc_pidpath.argtypes
+libproc.proc_name.restype = ctypes.c_int
+custom = os.path.expanduser(os.environ.get("OPENCODE_CHROME_PATH", ""))
+custom_path = os.path.realpath(custom) if custom else None
+browser_names = {"chrome", "google-chrome", "google-chrome-stable", "Google Chrome"}
+possible_names = {os.path.basename(name).casefold() for name in (*browser_names, custom, custom_path or "")}
+
+def inactive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    state = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
+    return state.returncode == 0 and state.stdout.strip().startswith("Z")
+
+rows = []
+for line in subprocess.check_output(["ps", "-axo", "pid=,uid=,stat="], text=True).splitlines():
+    pid, uid, state = line.split()
+    pid, uid = int(pid), int(uid)
+    if uid != os.geteuid() or pid == os.getpid() or state.startswith("Z"):
+        continue
+    executable_buffer = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+    if libproc.proc_pidpath(pid, executable_buffer, len(executable_buffer)) <= 0:
+        missing = ctypes.get_errno() == errno.ENOENT
+        if inactive(pid):
+            continue
+        if not missing:
+            raise RuntimeError("Cannot read native executable identity")
+        executable = None
+    else:
+        executable = os.fsdecode(executable_buffer.value)
+        if os.path.basename(executable) not in browser_names and not (custom_path and os.path.realpath(executable) == custom_path):
+            continue
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    buffer = ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX"))
+    size = ctypes.c_size_t(len(buffer))
+    if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
+        if inactive(pid):
+            continue
+        raise RuntimeError("Cannot read candidate argv")
+    data = buffer.raw[:size.value]
+    argc = struct.unpack_from("@i", data)[0]
+    start = struct.calcsize("@i")
+    end = data.index(b"\0", start)
+    launch = os.fsdecode(data[start:end])
+    if executable is None:
+        name = os.path.basename(launch)
+        if (argc <= 0 or not os.path.isabs(launch) or name in ("", ".", "..")
+                or name.casefold() in possible_names
+                or os.path.basename(os.path.realpath(launch)).casefold() in possible_names
+                or libproc.proc_name(pid, executable_buffer, len(executable_buffer)) <= 0
+                or os.fsdecode(executable_buffer.value) != name):
+            raise RuntimeError("Cannot rule out browser process")
+        continue
+    if os.path.realpath(launch) != os.path.realpath(executable):
+        raise ValueError("Executable identity changed")
+    start = end
+    while start < len(data) and data[start] == 0:
+        start += 1
+    if argc <= 0 or argc > len(data) - start or not os.path.isabs(executable):
+        raise ValueError("Invalid candidate argc")
+    profiles = []
+    headless = False
+    previous = b""
+    for index in range(argc):
+        end = data.index(b"\0", start)
+        arg = data[start:end]
+        if index == 0:
+            if not arg or not os.path.isabs(os.fsdecode(arg)) or os.path.realpath(os.fsdecode(arg)) != os.path.realpath(executable):
+                raise ValueError("Ambiguous candidate argv0 or padding")
+        elif re.match(rb"[A-Za-z_][A-Za-z0-9_]*=", arg):
+            # Empty argv0 can shift parsing into environment entries after NUL padding.
+            raise ValueError("Ambiguous argument/environment boundary")
+        elif index == 1 and arg == b"--headless":
+            headless = True
+        elif previous == b"--user-data-dir":
+            profiles.append(os.fsdecode(arg))
+        elif arg.startswith(b"--user-data-dir="):
+            profiles.append(os.fsdecode(arg[16:]))
+        previous = arg
+        start = end + 1
+    if previous == b"--user-data-dir" or len(profiles) > 1 or any(not os.path.isabs(value) for value in profiles):
+        raise ValueError("Ambiguous candidate profile")
+    if profiles:
+        rows.append([pid, profiles[0], executable, headless])
+print(json.dumps(rows))
+`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+  } catch (error) {
+    const detail = error.stderr?.match(/^\w+Error \d+$/m)?.[0];
+    const failure = new Error(`Cannot establish macOS process ownership; python3 on PATH and readable native process data are required (${detail || error.code || error.status || "query failed"})`);
+    if (error.status === 1 && detail) failure.code = "UNVERIFIED_PROCESS";
+    throw failure;
+  }
+}
+
+async function verifiedProcessRows() {
+  const deadline = Date.now() + START_TIMEOUT;
+  for (;;) {
+    try {
+      return processRows();
+    } catch (error) {
+      if (error.code !== "UNVERIFIED_PROCESS" || Date.now() >= deadline) throw error;
+      await sleep(200);
+    }
+  }
+}
+
+async function dedicatedBrowserPids(profile, number) {
+  const windows = process.platform === "win32";
+  const paths = windows ? path.win32 : path;
+  const normalize = (value) => windows ? paths.resolve(value).toLowerCase() : paths.resolve(value);
+  const resolvedProfile = normalize(profile);
+  return (await verifiedProcessRows()).filter(([pid, command, actualExecutable, headless]) => {
+    if (pid === process.pid) return false;
+    if (process.platform === "darwin") {
+      if (typeof command !== "string" || !actualExecutable) throw new Error("Cannot establish native profile ownership");
+      command = [actualExecutable, `--user-data-dir=${command}`];
+    }
+    const structured = Array.isArray(command);
+    if (!structured && !windows) throw new Error("Cannot establish process ownership without structured argv");
+    const executable = structured ? actualExecutable : command.match(/^("[^"]+"|'[^']+'|[^\s]+)(?=\s|$)/)?.[0];
+    if (!executable) return false;
+    const unquote = (value) => value.replace(/"([^"]*)"|'([^']*)'/g, (_, double, single) => double ?? single);
+    const identity = structured ? executable : unquote(executable);
+    const name = paths.basename(identity);
+    if (!(windows ? /^chrome\.exe$/i : /^(chrome|google-chrome(?:-stable)?|Google Chrome)$/).test(name) &&
+        !(process.env.OPENCODE_CHROME_PATH && normalize(identity) === normalize(expandHome(process.env.OPENCODE_CHROME_PATH)))) return false;
+    if (process.platform === "linux" && command.length === 1) {
+      // Recent Chrome rewrites its Linux argv as one string. Match only the exact command this tool launches.
+      const prefix = [identity, ...chromeArgs(resolvedProfile, number), ""].join(" ");
+      return command[0].startsWith(prefix);
+    }
+    const remainder = structured ? null : command.slice(executable.length);
+    const args = structured ? command.slice(1) : (remainder.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []).map(unquote);
+    const profiles = args.flatMap((arg, index) => arg === "--user-data-dir" ? [args[index + 1] || ""] : arg.startsWith("--user-data-dir=") ? [arg.slice(16)] : []);
+    if (profiles.length !== 1 || !paths.isAbsolute(profiles[0]) || normalize(profiles[0]) !== resolvedProfile) return false;
+    if (!(headless ?? (args[0] === "--headless"))) {
+      throw new Error("This profile is open in visible Chrome. Close it manually before running browser-test.");
+    }
+    return true;
+  }).map(([pid]) => pid);
+}
+
+async function terminateProfile(profile, number, maintenance = false) {
+  validateProfilePath(profile, maintenance || process.env.OPENCODE_BROWSER_TEST_ALLOW_TEMPLATE_PROFILE === "1");
+  const stopped = await dedicatedBrowserPids(profile, number);
+  if (!stopped.length) return waitForBrowserExit(profile, number, stopped);
+  let pids = stopped;
+  if (await devtoolsAvailable(number)) {
+    const client = await ownedBrowser(number, pids);
+    try {
+      await client.send("Browser.close").catch(() => {});
+    } finally {
+      client.ws.close();
+    }
+    const deadline = Date.now() + 5000;
+    do {
+      await sleep(100);
+      pids = await dedicatedBrowserPids(profile, number);
+      if (!pids.length) return waitForBrowserExit(profile, number, stopped);
+    } while (Date.now() < deadline);
+  }
+  if (process.platform === "win32") {
+    for (const pid of pids) child.spawnSync("taskkill", ["/PID", String(pid), "/T"], { stdio: "ignore" });
+    await sleep(800);
+    for (const pid of await dedicatedBrowserPids(profile, number)) child.spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+    return waitForBrowserExit(profile, number, stopped, true);
+  }
+  for (const pid of pids) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      continue;
+    }
+  }
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && ((await dedicatedBrowserPids(profile, number)).length || !(await portFree(number)))) await sleep(100);
+  for (const pid of await dedicatedBrowserPids(profile, number)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      continue;
+    }
+  }
+  await waitForBrowserExit(profile, number, stopped, true);
+}
+
+function checkProfileLock(profile, stoppedPids = []) {
+  const lock = path.join(profile, "SingletonLock");
+  const stat = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (process.platform !== "win32" && stat.isSymbolicLink()) {
+    const owner = fs.readlinkSync(lock);
+    const pid = stoppedPids.find(pid => owner === `${os.hostname()}-${pid}`);
+    if (pid) {
+      try { process.kill(pid, 0); }
+      catch (error) {
+        if (error.code === "ESRCH") return fs.unlinkSync(lock);
+        throw error;
+      }
+    }
+  }
+  throw new Error(`Cannot confirm Chrome closed: profile lock exists: ${lock}. Verify Chrome has exited before removing a stale lock.`);
+}
+
+async function waitForBrowserExit(profile, number, stoppedPids, checkProcesses = false) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (await portFree(number) && (!checkProcesses || !(await dedicatedBrowserPids(profile, number)).length)) return checkProfileLock(profile, stoppedPids);
+    await sleep(100);
+    checkProcesses = true;
+  }
+  const pids = await dedicatedBrowserPids(profile, number);
+  const portBusy = !(await portFree(number));
+  throw new Error(`Chrome did not fully close${pids.length ? `; remaining pids: ${pids.join(",")}` : ""}${portBusy ? `; port still busy: ${HOST}:${number}` : ""}`);
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data));
+  fs.renameSync(tmp, file);
+}
+
+function preferencesPath(profile) {
+  return path.join(profile, "Default", "Preferences");
+}
+
+function preferences(profile) {
+  return readJson(preferencesPath(profile)) || {};
+}
+
+function ensureLoopback(profile) {
+  const file = preferencesPath(profile);
+  const data = readJson(file);
+  if (data === null && fs.existsSync(file)) throw new Error(`Chrome Preferences is not valid JSON: ${file}`);
+  const prefs = data || {};
+  if (prefs.profile?.default_content_setting_values?.loopback_network === 1) return;
+  prefs.profile ||= {};
+  prefs.profile.default_content_setting_values ||= {};
+  prefs.profile.default_content_setting_values.loopback_network = 1;
+  writeJson(file, prefs);
+}
+
+function checkDisposableProfile(profile) {
+  validateProfilePath(profile);
+  if (fs.existsSync(profile) && profile !== defaultProfile() && !fs.existsSync(path.join(profile, ".browser-test"))) {
+    throw new Error("Refusing to reset an unrecognized custom profile directory");
+  }
+}
+
+function resetProfile(profile) {
+  checkDisposableProfile(profile);
+  checkProfileLock(profile);
+  const template = path.resolve(TEMPLATE_PROFILE);
+  if (!fs.existsSync(template)) throw new Error(`browser profile template missing: ${template}. Regenerate it from ${TEMPLATE_GUIDE}`);
+  fs.rmSync(profile, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(profile), { recursive: true });
+  fs.cpSync(template, profile, { recursive: true, verbatimSymlinks: true });
+  ensureLoopback(profile);
+}
+
+function extensionManifest(profile, id) {
+  const root = path.join(profile, "Default", "Extensions", id);
+  if (!fs.existsSync(root)) return null;
+  const versions = fs.readdirSync(root).sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+  for (const version of versions) {
+    const manifest = readJson(path.join(root, version, "manifest.json"));
+    if (manifest) return manifest;
+  }
+  return null;
+}
+
+function extensionInstalled(profile, ids) {
+  return ids.some((id) => extensionManifest(profile, id));
+}
+
+function tampermonkeyId(profile) {
+  const id = TM_IDS.find((candidate) => extensionManifest(profile, candidate));
+  if (!id) throw new Error("Tampermonkey is not installed in the browser-test template profile");
+  return id;
+}
+
+async function cdp(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => finish(new Error(`WebSocket connection timed out: ${wsUrl}`)), 3000);
+      const finish = (error) => {
+        clearTimeout(timer);
+        ws.onopen = ws.onerror = ws.onclose = null;
+        if (error) reject(error);
+        else resolve();
+      };
+      ws.onopen = () => finish();
+      ws.onerror = () => finish(new Error(`WebSocket connection failed: ${wsUrl}`));
+      ws.onclose = () => finish(new Error(`WebSocket closed: ${wsUrl}`));
+    });
+  } catch (error) {
+    ws.close();
+    throw error;
+  }
+  let id = 0;
+  const pending = new Map();
+  const listeners = new Set();
+  const failPending = () => {
+    for (const request of pending.values()) request.finish(new Error("WebSocket closed"));
+  };
+  ws.addEventListener("close", failPending);
+  ws.addEventListener("error", failPending);
+  ws.addEventListener("message", (event) => {
+    let data;
+    try { data = JSON.parse(event.data); } catch { return; }
+    if (data.id) {
+      const request = pending.get(data.id);
+      if (request) request.finish(data.error ? new Error(`${request.method}: ${JSON.stringify(data.error)}`) : null, data.result || {});
+    } else {
+      if (data.method === "Page.javascriptDialogOpening") {
+        send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
+      }
+      for (const listener of listeners) listener(data);
+    }
+  });
+  const send = (method, params = {}, timeout = 5000) => new Promise((resolve, reject) => {
+    const msg = ++id;
+    const finish = (error, result) => {
+      clearTimeout(timer);
+      pending.delete(msg);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const timer = setTimeout(() => finish(new Error(`${method} timed out`)), timeout);
+    pending.set(msg, { method, finish });
+    try { ws.send(JSON.stringify({ id: msg, method, params })); } catch (error) { finish(error); }
+  });
+  return { ws, send, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); } };
+}
+
+async function browserWs(number) {
+  return (await getJson(`${browserUrl(number)}/json/version`)).webSocketDebuggerUrl;
+}
+
+async function ownedBrowser(number, pids) {
+  const client = await cdp(await browserWs(number));
+  try {
+    const { processInfo } = await client.send("SystemInfo.getProcessInfo");
+    if (!processInfo.some(({ type, id }) => type === "browser" && pids.includes(id))) {
+      throw new Error(`DevTools port ${number} belongs to another browser`);
+    }
+    return client;
+  } catch (error) {
+    client.ws.close();
+    throw error;
+  }
+}
+
+async function createTarget(number, url) {
+  const client = await cdp(await browserWs(number));
+  try {
+    return (await client.send("Target.createTarget", { url, background: true })).targetId;
+  } finally {
+    client.ws.close();
+  }
+}
+
+async function closeTargets(number, ids) {
+  const unique = [...new Set(ids.filter(Boolean))];
+  if (!unique.length) return;
+  const client = await cdp(await browserWs(number)).catch(() => null);
+  if (!client) return;
+  try {
+    for (const targetId of unique) await client.send("Target.closeTarget", { targetId }).catch(() => {});
+  } finally {
+    client.ws.close();
+  }
+}
+
+async function findTarget(number, match, description, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const found = (await targets(number)).find(t => t.type === "page" && t.webSocketDebuggerUrl && match(t));
+    if (found) return found;
+    await sleep(100);
+  }
+  throw new Error(`DevTools target not found: ${description}`);
+}
+
+async function evaluate(target, expression, timeout = 5000) {
+  const client = await cdp(target.webSocketDebuggerUrl);
+  try {
+    if (target.type === "page") await client.send("Page.enable", {}, timeout);
+    return await evaluateClient(client, expression, timeout);
+  } finally {
+    client.ws.close();
+  }
+}
+
+async function evaluateClient(client, expression, timeout = 5000) {
+  const result = await client.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, timeout);
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "JavaScript evaluation failed");
+  return Object.prototype.hasOwnProperty.call(result.result || {}, "value") ? result.result.value : result.result?.description;
+}
+
+async function navigate(client, options) {
+  await client.send("Page.enable");
+  if (options["--navigate"]) {
+    const navigation = await client.send("Page.navigate", { url: options["--navigate"] });
+    if (navigation.errorText) throw new Error(navigation.errorText);
+    return navigation;
+  }
+  const loader = async () => (await client.send("Page.getFrameTree")).frameTree.frame.loaderId;
+  const before = await loader();
+  await client.send("Page.reload", { ignoreCache: true });
+  const deadline = Date.now() + START_TIMEOUT;
+  while (await loader() === before) {
+    if (Date.now() >= deadline) throw new Error("Reload did not commit");
+    await sleep(100);
+  }
+}
+
+function brief(text) {
+  const clean = text.replace(/(?:https?|wss?|chrome-extension):\/\/[^\s"'<>]+/gi, url =>
+    url.split(/[?#]/, 1)[0].replace(/^(.*?:\/\/)[^/]*@/, "$1"));
+  return clean.length > 200 ? `${clean.slice(0, 199)}…` : clean;
+}
+
+function inspectionEvent(kind, event) {
+  if (kind === "failedNetwork") return {
+    url: event.url && brief(event.url),
+    status: event.status ?? event.errorText,
+    blocked: event.blockedReason,
+    cors: event.corsErrorStatus?.corsError,
+  };
+  const detail = event.exceptionDetails;
+  const frame = (detail ?? event).stackTrace?.callFrames?.[0] ?? detail ?? event;
+  const text = detail?.exception?.description?.split("\n", 1)[0] ?? detail?.text ?? event.text ??
+    event.args.map(arg => arg.description ?? arg.value ?? arg.unserializableValue ?? arg.type).join(" ");
+  const line = frame.lineNumber;
+  return {
+    level: detail ? "exception" : event.level ?? event.type,
+    text: brief(text),
+    at: frame.url ? brief(frame.url) + (line >= 0 ? `:${line + 1}` : "") : undefined,
+  };
+}
+
+async function inspect(client, options) {
+  const raw = options["--raw"] || options["--target"];
+  const output = raw ? { console: [], errors: [], failedNetwork: [] } : {};
+  const samples = new Map();
+  const record = (kind, event) => {
+    if (raw) {
+      output[kind].push(event);
+      if (kind === "console" && (event.type === "error" || event.level === "error")) output.errors.push(event);
+      return;
+    }
+    const item = inspectionEvent(kind, event);
+    let group = kind;
+    if (item.level === "exception") group = "exceptions";
+    if (item.level === "error") group = "errors";
+    if (item.level === "warning") group = "warnings";
+    const key = JSON.stringify(item);
+    const match = samples.get(key);
+    if (match) match.count = (match.count ?? 1) + 1;
+    else if ((output[group] ??= []).length < 5) {
+      samples.set(key, item);
+      output[group].push(item);
+    } else {
+      const omitted = output.omitted ??= {};
+      omitted[group] = (omitted[group] ?? 0) + 1;
+      output.details = "Repeat with --raw";
+    }
+  };
+  const requests = new Map();
+  const unsubscribe = client.subscribe(({ method, params = {} }) => {
+    if (method === "Runtime.consoleAPICalled") record("console", params);
+    else if (method === "Runtime.exceptionThrown") record("errors", params);
+    else if (method === "Log.entryAdded") record("console", params.entry);
+    else if (method === "Network.requestWillBeSent") requests.set(params.requestId, params.request?.url);
+    else if (method === "Network.responseReceived" && params.response?.status >= 400) {
+      record("failedNetwork", { requestId: params.requestId, url: params.response.url, status: params.response.status });
+    } else if (method === "Network.loadingFailed") {
+      record("failedNetwork", { ...params, url: requests.get(params.requestId) || null });
+      requests.delete(params.requestId);
+    } else if (method === "Network.loadingFinished") requests.delete(params.requestId);
+  });
+  try {
+    await client.send("Runtime.enable");
+    await client.send("Log.enable");
+    await client.send("Network.enable");
+    if (options["--navigate"] || options["--reload"]) await navigate(client, options);
+    await new Promise((resolve, reject) => {
+      const finish = (error) => {
+        clearTimeout(timer);
+        client.ws.removeEventListener("close", disconnected);
+        client.ws.removeEventListener("error", disconnected);
+        if (error) reject(error);
+        else resolve();
+      };
+      const disconnected = () => finish(new Error("WebSocket closed during inspection"));
+      const timer = setTimeout(() => finish(), options["--inspect"] * 1000);
+      client.ws.addEventListener("close", disconnected);
+      client.ws.addEventListener("error", disconnected);
+      if (client.ws.readyState !== 1) disconnected();
+    });
+    return output;
+  } finally {
+    unsubscribe();
+  }
+}
+
+async function reloadUserscriptPages(number, rules) {
+  const reloaded = [];
+  for (const target of await targets(number)) {
+    if (target.type !== "page" || !target.webSocketDebuggerUrl || !pageMatchesRules(target.url, rules)) continue;
+    const client = await cdp(target.webSocketDebuggerUrl).catch(() => null);
+    if (!client) continue;
+    try {
+      await client.send("Page.reload", { ignoreCache: true }, 5000);
+      reloaded.push(target.url);
+    } finally {
+      client.ws.close();
+    }
+  }
+  return reloaded;
+}
+
+async function requireDevtools(number, profile) {
+  if (!(await devtoolsAvailable(number))) throw new Error(`No test session at ${browserUrl(number)}. Use --open <url>.`);
+  const client = await ownedBrowser(number, await dedicatedBrowserPids(profile, number));
+  client.ws.close();
+}
+
+async function extensions(number, update = false) {
+  const id = await createTarget(number, "chrome://extensions/");
+  try {
+    const page = await findTarget(number, t => t.id === id && t.url.startsWith("chrome://extensions/"), "extension settings");
+    if (update) await evaluate(page, `new Promise((resolve, reject) => chrome.developerPrivate.autoUpdate(() => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve(true);
+    }))`, 60000);
+    return await evaluate(page, `chrome.developerPrivate.getExtensionsInfo().then(list => Object.fromEntries(
+      Object.entries(${JSON.stringify(EXTENSIONS)}).map(([name, ids]) => {
+        const ext = list.find(e => ids.includes(e.id));
+        if (!ext) return [name, {state:"MISSING"}];
+        const hosts = ext.permissions.runtimeHostPermissions?.hostAccess;
+        const state = ext.state !== "ENABLED" ? ext.state :
+          name === "Tampermonkey" && !ext.userScriptsAccess?.isActive ? "Allow User Scripts is off" :
+          hosts !== "ON_ALL_SITES" ? "Site access: " + hosts : "ENABLED";
+        return [name, {state, version:ext.version}];
+      })
+    ))`);
+  } finally {
+    await closeTargets(number, [id]);
+  }
+}
+
+function extensionIssues(states) {
+  return Object.entries(states).filter(([, e]) => e.state !== "ENABLED").map(([name, e]) => `${name}: ${e.state}`);
+}
+
+function requireExtensions(states) {
+  const issues = extensionIssues(states);
+  if (issues.length) throw new Error(`${issues.join("; ")}. Run --close, then --open <url> to recheck the template and rebuild the project profile. Restore test installs and resume checks.`);
+}
+
+async function stylus(profile, number, source) {
+  const id = STYLUS_IDS.find((candidate) => extensionManifest(profile, candidate));
+  if (!id) throw new Error(`Stylus is missing from the test profile; check ${TEMPLATE_GUIDE}`);
+  const origin = `chrome-extension://${id}/`;
+  const expression = source === undefined
+    ? `Promise.resolve(API.styles.getAll()).then(styles => styles.map(s => ({name:s.name, version:s.usercssData?.version ?? null})))`
+    : `(async () => {
+        const sourceCode = ${JSON.stringify(source)};
+        const style = await API.usercss.install({sourceCode});
+        const saved = await API.styles.get(style.id);
+        if (!saved?.enabled || saved.sourceCode !== sourceCode) throw new Error("Stylus did not enable the requested source");
+        return {name:saved.name, version:saved.usercssData.version};
+      })()`;
+  let wake;
+  const deadline = Date.now() + START_TIMEOUT;
+  try {
+    do {
+      const worker = (await targets(number)).find(t => t.type === "service_worker" && t.url === `${origin}sw.js`);
+      if (worker) {
+        try {
+          return await evaluate(worker, expression, 8000);
+        } catch (error) {
+          if (!/WebSocket|API is not defined|Runtime.evaluate timed out|Target closed/.test(error.message)) throw error;
+          if (wake) throw error;
+        }
+      }
+      if (!wake) {
+        const {state} = (await extensions(number)).Stylus;
+        if (state !== "ENABLED") throw new Error(`Stylus: ${state}. Refresh the clean template first.`);
+        wake = await createTarget(number, `${origin}manage.html`);
+      }
+      await sleep(100);
+    } while (Date.now() < deadline);
+    throw new Error("Stylus service worker did not start. Check the extension in the test profile.");
+  } finally {
+    if (wake) await closeTargets(number, [wake]);
+  }
+}
+
+async function installTampermonkey(profile, number, url, reloadMatches = true) {
+  const id = tampermonkeyId(profile);
+  const rules = reloadMatches && await getText(url).then(userscriptUrlRules).catch(() => ({ include: [], exclude: [] }));
+  const list = await targets(number);
+  const worker = list.find(t => t.type === "service_worker" && t.url.startsWith(`chrome-extension://${id}/`));
+  if (worker) {
+    const deadline = Date.now() + START_TIMEOUT;
+    while (!await evaluate(worker, `chrome.declarativeNetRequest.getSessionRules().then(rules =>
+      rules.some(r => r.action.type === "redirect" && r.condition.resourceTypes?.includes("main_frame")))`)) {
+      if (Date.now() >= deadline) throw new Error("Tampermonkey installer redirects are not ready. Check --status.");
+      await sleep(100);
+    }
+  }
+  const existing = new Set(list.map(t => t.id));
+  let target = null;
+  const createdTarget = await createTarget(number, url);
+  try {
+    target = await findTarget(number, t => !existing.has(t.id) && t.url.startsWith(`chrome-extension://${id}/ask.html`), "Tampermonkey installer", 10000);
+    const expression = `(() => {
+      const button = Array.from(document.querySelectorAll("input[type=button],button"))
+        .find((el) => /^(Install|Update|Reinstall)$/i.test((el.value || el.innerText || "").trim()));
+      if (!button) return { installed: false, reason: "Installer not ready" };
+      button.click();
+      return { installed: true };
+    })()`;
+    let result = null;
+    for (let i = 0; i < 25; i++) {
+      result = await evaluate(target, expression, 5000);
+      if (result?.installed) break;
+      await sleep(200);
+    }
+    if (result?.installed && rules) result.reloadedPages = await reloadUserscriptPages(number, rules);
+    return result;
+  } finally {
+    await closeTargets(number, [createdTarget, target?.id]);
+  }
+}
+
+async function deleteTampermonkey(profile, number, name) {
+  const id = tampermonkeyId(profile);
+  const createdTarget = await createTarget(number, `chrome-extension://${id}/options.html#nav=dashboard`);
+  let target = null;
+  try {
+    target = await findTarget(number, t => t.id === createdTarget, "Tampermonkey dashboard");
+    const expression = `(() => {
+      const wanted = ${JSON.stringify(name)};
+      window.confirm = () => true;
+      const text = (el) => (el.innerText || el.value || el.title || el.getAttribute("aria-label") || "").trim();
+      const row = Array.from(document.querySelectorAll("tr.scripttr,tr,.script,.script-row"))
+        .find((el) => (el.querySelector("td.script_name span")?.innerText || text(el)).trim() === wanted);
+      if (!row) return { deleted: false, reason: "script not found", scripts: Array.from(document.querySelectorAll("tr.scripttr")).map(text).filter(Boolean) };
+      const control = Array.from(row.querySelectorAll("button,input,i,a,span"))
+        .find((el) => /delete|trash|remove/i.test(text(el)) || /delete|trash|remove/i.test(el.className || ""));
+      if (!control) return { deleted: false, reason: "delete control not found", text: text(row).slice(0, 500) };
+      control.click();
+      return { deleted: true, name: wanted };
+    })()`;
+    let result = null;
+    for (let i = 0; i < 25; i++) {
+      result = await evaluate(target, expression, 5000);
+      if (result?.deleted) break;
+      await sleep(200);
+    }
+    return result;
+  } finally {
+    await closeTargets(number, [createdTarget, target?.id]);
+  }
+}
+
+async function dashboardScripts(profile, number) {
+  const id = tampermonkeyId(profile);
+  const createdTarget = await createTarget(number, `chrome-extension://${id}/options.html#nav=dashboard`);
+  try {
+    const target = await findTarget(number, t => t.id === createdTarget, "Tampermonkey dashboard");
+    for (let i = 0; i < 20; i++) {
+      const scripts = await evaluate(target, `(() => {
+        const table = document.querySelector("table.scripttable");
+        if (!table) return null;
+        const scripts = [];
+        for (const row of table.querySelectorAll("tbody tr.scripttr")) {
+          const name = row.querySelector("td.script_name span")?.textContent.trim();
+          if (name && name !== "<New userscript>") {
+            scripts.push({ name, version: row.querySelector("td.script_version")?.textContent.trim() || null });
+          }
+        }
+        if (scripts.length) return scripts;
+        return table.innerText.includes("No script is installed") ? [] : null;
+      })()`);
+      if (Array.isArray(scripts)) return scripts.sort((a, b) => a.name.localeCompare(b.name));
+      await sleep(200);
+    }
+    return null;
+  } finally {
+    await closeTargets(number, [createdTarget]);
+  }
+}
+
+async function localViteDiagnostics(number) {
+  const out = [];
+  for (const target of await targets(number)) {
+    if (target.type !== "page" || !target.url?.startsWith("https://") || !target.webSocketDebuggerUrl) continue;
+    const resources = await evaluate(target, `(() => performance.getEntriesByType('resource').map((entry) => ({ url: entry.name, responseStatus: entry.responseStatus || 0 })))()`, 5000).catch(() => []);
+    if (!Array.isArray(resources)) continue;
+    const urls = resources.filter((entry) => LOCAL_VITE_RE.test(entry.url)).map((entry) => entry.url);
+    if (urls.length) out.push({ pageUrl: target.url, localViteUserscriptUrls: urls, failedLocalViteUserscriptRequests: resources.filter((entry) => LOCAL_VITE_RE.test(entry.url) && ![200, 304].includes(entry.responseStatus)) });
+  }
+  return out;
+}
+
+async function status(chrome, profile, number, raw = true) {
+  const prefs = preferences(profile);
+  const setting = prefs.profile?.default_content_setting_values?.loopback_network;
+  const active = await devtoolsAvailable(number);
+  if (active) await requireDevtools(number, profile);
+  const states = active ? await extensions(number) : null;
+  const stylusInstalled = states ? states.Stylus.state === "ENABLED" : extensionInstalled(profile, STYLUS_IDS);
+  const tampermonkeyInstalled = states ? states.Tampermonkey.state === "ENABLED" : extensionInstalled(profile, TM_IDS);
+  const [scripts, styles, diagnostics] = await Promise.all([
+    active && tampermonkeyInstalled ? dashboardScripts(profile, number) : null,
+    active && stylusInstalled ? stylus(profile, number) : null,
+    active ? localViteDiagnostics(number) : [],
+  ]);
+  if (!raw) {
+    const result = { devtoolsAvailable: active, loopback: SETTING_LABELS[setting] ?? setting ?? null };
+    if (!active) return { ...result, portFree: await portFree(number), profileExists: fs.existsSync(profile) };
+    result.extensions = Object.fromEntries(Object.entries(states).map(([name, ext]) =>
+      [name, ext.state === "ENABLED" ? ext.version : ext]));
+    result.scripts = scripts;
+    result.styles = styles;
+    if (tampermonkeyInstalled && scripts === null) result.error = "Cannot read Tampermonkey dashboard";
+    if (diagnostics.length) result.vite = diagnostics.map(entry => ({
+      page: brief(entry.pageUrl),
+      requests: entry.localViteUserscriptUrls.length,
+      failed: entry.failedLocalViteUserscriptRequests.map(r => ({ url: brief(r.url), status: r.responseStatus })),
+    }));
+    return result;
+  }
+  return {
+    chrome,
+    profile,
+    port: number,
+    browserUrl: browserUrl(number),
+    profileExists: fs.existsSync(profile),
+    devtoolsAvailable: active,
+    portFree: await portFree(number),
+    tampermonkeyInstalled,
+    stylusInstalled,
+    extensions: states,
+    scripts,
+    styles,
+    loopbackNetworkPermissions: { default: setting == null ? null : { setting, label: SETTING_LABELS[setting] || String(setting) } },
+    localViteUserscriptDiagnostics: diagnostics,
+  };
+}
+
+function chromeArgs(profile, number) {
+  return [
+    "--headless",
+    `--remote-debugging-address=${HOST}`,
+    `--remote-debugging-port=${number}`,
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-session-crashed-bubble",
+    "--disable-notifications",
+    "--mute-audio",
+    "--window-size=1280,900",
+  ];
+}
+
+async function launchBrowser(chrome, profile, number, url, mode) {
+  const template = profile === path.resolve(TEMPLATE_PROFILE);
+  if (!template) checkDisposableProfile(profile);
+  if (mode === "--launch") await terminateProfile(profile, number);
+  else if ((await dedicatedBrowserPids(profile, number)).length) {
+    throw new Error(template ? "Template refresh already running. Retry after it finishes." : "Project Chrome is busy. Check --status first.");
+  }
+  if (!(await portFree(number))) throw new Error(`Port ${HOST}:${number} is already in use. Run browser-test --close or set OPENCODE_BROWSER_TEST_PORT to a free port.`);
+  checkProfileLock(profile);
+  if (template) {
+    validateProfilePath(profile, true);
+    fs.mkdirSync(profile, { recursive: true });
+    ensureLoopback(profile);
+  } else {
+    await refreshTemplate();
+    if (!(await portFree(number)) || (await dedicatedBrowserPids(profile, number)).length) throw new Error("Project Chrome or port is busy. Check --status first.");
+    resetProfile(profile);
+    fs.writeFileSync(path.join(profile, ".browser-test"), "");
+  }
+  const proc = child.spawn(chrome, [...chromeArgs(profile, number), url], {
+    detached: true, stdio: "ignore", windowsHide: true,
+  });
+  await require("node:events").once(proc, "spawn");
+  proc.unref();
+  const deadline = Date.now() + START_TIMEOUT;
+  while (Date.now() < deadline) {
+    if (await devtoolsAvailable(number)) return requireDevtools(number, profile);
+    await sleep(200);
+  }
+  await terminateProfile(profile, number, mode === "--refresh-template");
+  throw new Error(`Chrome did not expose DevTools at ${browserUrl(number)} within ${START_TIMEOUT / 1000}s`);
+}
+
+async function refreshTemplate() {
+  const profile = path.resolve(TEMPLATE_PROFILE);
+  const number = 19223 + zlib.crc32(Buffer.from(profile)) % PORT_SPAN;
+  validateProfilePath(profile, true);
+  if (!extensionInstalled(profile, STYLUS_IDS) || !extensionInstalled(profile, TM_IDS)) {
+    throw new Error(`Build the clean template first: ${TEMPLATE_GUIDE}`);
+  }
+  await launchBrowser(chromePath(), profile, number, "chrome://extensions/", "--refresh-template");
+  try {
+    const states = await extensions(number, true);
+    const issues = extensionIssues(states);
+    if (issues.length) {
+      throw new Error(`${issues.join("; ")}. Ask the user to fix the clean template (${profile}) using ${TEMPLATE_GUIDE}. After Chrome closes, retry --open <url> from the project or --refresh-template for maintenance.`);
+    }
+    return Object.fromEntries(Object.entries(states).map(([name, s]) => [name, s.version]));
+  } finally {
+    await terminateProfile(profile, number, true);
+  }
+}
+
+function targetList(list, raw) {
+  return list.filter(t => t.webSocketDebuggerUrl).map(({ id, type, url, title }) => {
+    if (raw) return { id, type, url, title };
+    const short = url.replace(/^chrome-extension:\/\/([^/]+)/, (origin, key) =>
+      Object.entries(EXTENSIONS).find(([, ids]) => ids.includes(key))?.[0] ?? origin);
+    const target = { id, type, url: brief(short.split(/[?#]/, 1)[0]) };
+    if (type === "page" && title && title !== url) target.title = brief(title);
+    return target;
+  });
+}
+
+const HELP = `browser-test (headless)
+  --open <url> | --page (only web tab) | --target <id>  [actions]
+  Actions: --stylus-install <file.user.css> | --tampermonkey-install <url>
+           --navigate <url> | --reload, --inspect <seconds>, --wait <selector>,
+           --css <selectors>, --eval <js>, --screenshot <png>, --status
+  --status | --pages | --close | --launch <url> (reset) | --refresh-template
+  --tampermonkey-install <url> | --tampermonkey-delete <exact-name>
+  --raw for full results. --help --raw for details and environment.`;
+
+const DETAILS = `
+  --open checks extension updates before a fresh headless start or reuses
+  the running project session. All test and maintenance commands are headless.
+  --page selects the only web tab. --css prints computed foreground/background
+  for the first match of each comma-separated selector. --wait waits for a DOM match.
+  --stylus-install installs or updates by name and namespace using live Stylus.
+  --close ends the session. --launch always resets it from the template.
+  --refresh-template checks updates and permissions, then closes the template.
+  If permissions are missing, ask the user to fix the template, then retry --open.
+  Combined installs navigate or reload the selected page before checks.
+  Standalone Tampermonkey installs reload matching pages. Deletion moves to trash.
+  Add --status to include session checks. --check and --launch return full status.
+
+Navigation waits for DOM readiness before checks. --inspect groups similar messages
+and shows up to five samples per category. --target or --raw keeps raw events.
+--raw includes full URLs, target titles, paths and diagnostics where applicable.
+--pages lists all inspectable targets, including extensions and service workers.
+--inspect accepts finite seconds > 0 and <= 3600. Captures during the window only;
+use --reload to catch startup events. Collection includes raw CDP console/error events,
+HTTP >= 400 responses and loadingFailed events. Page actions require a page target.
+CDP may replay buffered console/log entries when their domains are enabled.
+Evaluation awaits promises and fails on JavaScript exceptions. CDP commands time out after 5s.
+
+Environment: OPENCODE_BROWSER_TEST_PORT, OPENCODE_BROWSER_TEST_START_TIMEOUT (seconds),
+OPENCODE_BROWSER_TEST_TEMPLATE_PROFILE, OPENCODE_BROWSER_TEST_ALLOW_TEMPLATE_PROFILE=1,
+OPENCODE_BROWSER_PROFILE_DIR, OPENCODE_CHROME_PATH.
+Default profile: .opencode/browser-mcp-profile; template: ${DEFAULT_TEMPLATE}.
+Requires Node with WebSocket and, on macOS, python3 for Chrome ownership checks.
+`;
+
+function parseArgs(args) {
+  const withValues = new Set(["--open", "--launch", "--stylus-install", "--wait", "--css", "--tampermonkey-install", "--tampermonkey-delete", "--target", "--eval", "--screenshot", "--inspect", "--navigate"]);
+  const withoutValues = new Set(["--help", "--raw", "--status", "--check", "--close", "--pages", "--page", "--reload", "--refresh-template"]);
+  const out = {};
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (!withValues.has(flag) && !withoutValues.has(flag)) throw new Error(`Unknown option: ${flag}`);
+    if (Object.hasOwn(out, flag)) throw new Error(`Duplicate option: ${flag}`);
+    if (withValues.has(flag)) {
+      const value = args[++i];
+      if (!value || value.startsWith("--")) throw new Error(`${flag} requires a value`);
+      out[flag] = value;
+    } else out[flag] = true;
+  }
+  const commands = ["--help", "--open", "--page", "--launch", "--refresh-template", "--check", "--close", "--pages", "--tampermonkey-delete", "--target"];
+  const selected = out["--open"] || out["--page"] || out["--target"];
+  if (!selected) commands.push("--tampermonkey-install", "--status");
+  const chosen = commands.filter(flag => out[flag]);
+  if (chosen.length !== 1) throw new Error("Choose exactly one command; see --help");
+  const actions = ["--eval", "--screenshot", "--inspect", "--navigate", "--reload", "--stylus-install", "--wait", "--css"].some(flag => out[flag]);
+  if (actions && !selected) throw new Error("Actions require --open, --page or --target");
+  if (selected && !out["--open"] && !actions && !out["--tampermonkey-install"]) throw new Error(`${chosen[0]} requires an action`);
+  if (out["--stylus-install"] && out["--tampermonkey-install"]) throw new Error("Choose one install per command");
+  if (out["--navigate"] && (out["--open"] || out["--reload"])) throw new Error("Choose one navigation");
+  if (out["--inspect"]) {
+    const seconds = Number(out["--inspect"]);
+    if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 3600) throw new Error("--inspect seconds must be > 0 and <= 3600");
+    out["--inspect"] = seconds;
+  }
+  for (const flag of ["--open", "--launch", "--tampermonkey-install", "--navigate"]) {
+    if (out[flag]) {
+      try { new URL(out[flag]); } catch { throw new Error(`${flag} requires an absolute URL`); }
+    }
+  }
+  if (out["--open"] && !/^https?:\/\//i.test(out["--open"])) throw new Error("--open requires an HTTP(S) URL");
+  return { command: chosen[0], args: out };
+}
+
+async function webPage(number, options, fresh) {
+  const url = options["--open"] && new URL(options["--open"]).href;
+  if (fresh) {
+    options["--navigate"] = url;
+    return findTarget(number, t => t.url.startsWith("chrome://newtab"), "new tab", START_TIMEOUT);
+  }
+  const pages = (await targets(number)).filter(t => t.type === "page" && /^https?:/.test(t.url));
+  const matches = pages.filter(t => t.url === url);
+  if (matches.length === 1) return matches[0];
+  if (pages.length > 1) throw new Error("Multiple web tabs; select --target from --pages");
+  if (!pages.length) {
+    if (!url) throw new Error("No web tab. Use --open <url>.");
+    const id = await createTarget(number, url);
+    return findTarget(number, t => t.id === id && /^https?:/.test(t.url), "web page", START_TIMEOUT);
+  }
+  if (url) options["--navigate"] = url;
+  return pages[0];
+}
+
+async function ready(client, selector) {
+  const expression = `location.href !== 'about:blank' && document.readyState !== 'loading' && ${selector ? `!!document.querySelector(${JSON.stringify(selector)})` : "true"}`;
+  const deadline = Date.now() + START_TIMEOUT;
+  do {
+    try {
+      if (await evaluateClient(client, expression)) return;
+    } catch (error) {
+      if (!/context was destroyed|Cannot find context/i.test(error.message)) throw error;
+    }
+    await sleep(100);
+  } while (Date.now() < deadline);
+  throw new Error(`Timed out waiting for ${selector || "document"}`);
+}
+
+async function targetActions(profile, number, options, fresh) {
+  const id = options["--target"];
+  const target = id ? (await targets(number)).find(t => t.id === id && t.webSocketDebuggerUrl) : await webPage(number, options, fresh);
+  if (!target) throw new Error(`Inspectable target not found: ${id}`);
+  const page = target.type === "page";
+  if (!page && ["--navigate", "--reload", "--screenshot", "--wait", "--css", "--stylus-install", "--tampermonkey-install"].some(k => options[k])) throw new Error("This action requires a page");
+  const result = id ? { target: id } : {};
+  if (options["--stylus-install"]) {
+    const source = fs.readFileSync(expandHome(options["--stylus-install"]), "utf8");
+    if (!source.includes("==UserStyle==")) throw new Error("Missing UserStyle metadata");
+    result.style = await stylus(profile, number, source);
+  } else if (options["--tampermonkey-install"]) {
+    const install = await installTampermonkey(profile, number, options["--tampermonkey-install"], false);
+    if (!install.installed) throw new Error(`Tampermonkey: ${install.reason}`);
+    result.installed = true;
+  }
+  if ((result.style || result.installed) && !options["--navigate"]) options["--reload"] = true;
+  const client = await cdp(target.webSocketDebuggerUrl);
+  try {
+    if (options["--inspect"]) result.inspection = await inspect(client, options);
+    else if (options["--navigate"] || options["--reload"]) {
+      const navigation = await navigate(client, options);
+      if (id && navigation) result.navigation = navigation;
+    }
+    if (page && (!id || options["--navigate"] || options["--reload"] || options["--wait"])) await ready(client, options["--wait"]);
+    if (options["--css"]) result.css = await evaluateClient(client, `Object.fromEntries(${JSON.stringify(options["--css"].split(",").map(s => s.trim()))}.map(s => {
+      const [selector, pseudo] = s.split("::");
+      const el = document.querySelector(selector);
+      if (!el) return [s,null];
+      const css = getComputedStyle(el, pseudo && "::" + pseudo);
+      return [s,{color:css.color,background:css.backgroundColor}];
+    }))`);
+    if (Object.hasOwn(options, "--eval")) result.value = await evaluateClient(client, options["--eval"]);
+    if (options["--screenshot"]) {
+      const screenshot = await client.send("Page.captureScreenshot", { format: "png" });
+      const file = path.resolve(expandHome(options["--screenshot"]));
+      fs.writeFileSync(file, Buffer.from(screenshot.data, "base64"));
+      result.screenshot = file;
+    }
+    if (!Object.keys(result).length) result.url = await evaluateClient(client, "location.origin + location.pathname");
+    return result;
+  } finally {
+    client.ws.close();
+  }
+}
+
+async function main() {
+  const { command, args } = parseArgs(process.argv.slice(2));
+  if (args["--help"]) return console.log(args["--raw"] ? HELP + DETAILS : HELP);
+  const profile = profileDir();
+  const number = port();
+  if (!Number.isInteger(number) || number < 1 || number > 65535) throw new Error("OPENCODE_BROWSER_TEST_PORT must be an integer from 1 to 65535");
+  if (!Number.isFinite(START_TIMEOUT) || START_TIMEOUT <= 0 || START_TIMEOUT > 3600000) throw new Error("OPENCODE_BROWSER_TEST_START_TIMEOUT must be > 0 and <= 3600 seconds");
+  if (args["--refresh-template"]) return refreshTemplate();
+  const building = profile === path.resolve(TEMPLATE_PROFILE) && process.env.OPENCODE_BROWSER_TEST_ALLOW_TEMPLATE_PROFILE === "1";
+  validateProfilePath(profile, building && !args["--open"]);
+  if (args["--close"]) return terminateProfile(profile, number);
+  if (command === "--status" || command === "--check") return status(chromePath(), profile, number, !!args["--raw"] || command === "--check");
+  if (args["--launch"]) {
+    const chrome = chromePath();
+    await launchBrowser(chrome, profile, number, args["--launch"], command);
+    const result = await status(chrome, profile, number);
+    if (!building) requireExtensions(result.extensions);
+    return result;
+  }
+  const fresh = args["--open"] && !(await devtoolsAvailable(number));
+  if (fresh) {
+    await launchBrowser(chromePath(), profile, number, "chrome://newtab/", command);
+  } else await requireDevtools(number, profile);
+  const installUrl = args["--tampermonkey-install"];
+  if (args["--open"] || args["--stylus-install"] || installUrl) requireExtensions(await extensions(number));
+  if (command === "--tampermonkey-install") return installTampermonkey(profile, number, installUrl);
+  if (args["--tampermonkey-delete"]) return deleteTampermonkey(profile, number, args["--tampermonkey-delete"]);
+  if (args["--pages"]) return targetList(await targets(number), args["--raw"]);
+  const result = await targetActions(profile, number, args, fresh);
+  if (args["--status"]) result.status = await status(chromePath(), profile, number, !!args["--raw"]);
+  return result;
+}
+
+main().then(result => {
+  if (result !== undefined) console.log(JSON.stringify(result));
+}).catch((error) => {
+  console.error(`browser-test: ${error.message}`);
+  process.exitCode = 1;
+});
