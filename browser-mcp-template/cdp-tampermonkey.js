@@ -23,14 +23,16 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const getJson = (url) =>
   new Promise((resolve, reject) => {
     http
-      .get(url, (res) => {
+      .get(url, { signal: AbortSignal.timeout(5000) }, (res) => {
         let data = "";
+        res.setEncoding("utf8");
+        res.on("error", reject);
         res.on("data", (chunk) => (data += chunk));
         res.on("end", () => {
           try {
             resolve(JSON.parse(data));
-          } catch {
-            resolve(data);
+          } catch (error) {
+            reject(error);
           }
         });
       })
@@ -126,7 +128,7 @@ const commands = {
 };
 
 const command = process.argv[2];
-if (!commands[command]) {
+if (!Object.hasOwn(commands, command)) {
   console.error(
     `Usage: ${process.argv[1]} open-webstore-tabs|webstore-urls|install|delete-smoke`,
   );

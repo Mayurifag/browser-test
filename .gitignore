@@ -1,4 +1,5 @@
 /node_modules/
 /.opencode/browser-mcp-profile/
+/.opencode/browser-mcp-profile.staging-*/
 /browser-mcp-template/profile/
 /profile/
