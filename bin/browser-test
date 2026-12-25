@@ -694,24 +694,38 @@ async function ownedBrowser(number, pids) {
   }
 }
 
-async function createTarget(number, url) {
-  const client = await cdp(await browserWs(number));
+async function createTarget(number, url, getBrowser) {
+  const client = getBrowser ? await getBrowser() : await cdp(await browserWs(number));
   try {
     return (await client.send("Target.createTarget", { url, background: true })).targetId;
   } finally {
-    client.ws.close();
+    if (!getBrowser) client.ws.close();
   }
 }
 
-async function closeTargets(number, ids) {
+async function closeTargets(number, ids, getBrowser) {
   const unique = [...new Set(ids.filter(Boolean))];
   if (!unique.length) return;
-  const client = await cdp(await browserWs(number)).catch(() => null);
-  if (!client) return;
+  const client = getBrowser ? await getBrowser() : await cdp(await browserWs(number));
+  const close = async (browser, targetId) => {
+    const { success } = await browser.send("Target.closeTarget", { targetId });
+    if (success === false) throw new Error(`Failed to close target ${targetId}`);
+  };
   try {
-    for (const targetId of unique) await client.send("Target.closeTarget", { targetId }).catch(() => {});
+    const results = await Promise.allSettled(unique.map(async targetId => {
+      try {
+        await close(client, targetId);
+      } catch (error) {
+        if (!getBrowser && client.ws.readyState !== WebSocket.OPEN) throw error;
+        const current = getBrowser ? await getBrowser() : client;
+        const { targetInfos } = await current.send("Target.getTargets");
+        if (targetInfos.some(t => t.targetId === targetId)) await close(current, targetId);
+      }
+    }));
+    const failed = results.find(result => result.status === "rejected");
+    if (failed) throw failed.reason;
   } finally {
-    client.ws.close();
+    if (!getBrowser) client.ws.close();
   }
 }
 
@@ -739,6 +753,25 @@ async function evaluateClient(client, expression, timeout = 5000) {
   const result = await client.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, timeout);
   if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text || "JavaScript evaluation failed");
   return Object.prototype.hasOwnProperty.call(result.result || {}, "value") ? result.result.value : result.result?.description;
+}
+
+async function pollPage(target, expression, attempts, done) {
+  let client;
+  let result;
+  try {
+    for (let i = 0; i < attempts; i++) {
+      if (client?.ws.readyState !== WebSocket.OPEN) {
+        client = await cdp(target.webSocketDebuggerUrl);
+        await client.send("Page.enable");
+      }
+      result = await evaluateClient(client, expression);
+      if (done(result)) break;
+      await sleep(200);
+    }
+    return result;
+  } finally {
+    client?.ws.close();
+  }
 }
 
 async function navigate(client, options) {
@@ -868,13 +901,12 @@ async function reloadUserscriptPages(number, rules) {
 }
 
 async function requireDevtools(number, profile) {
-  if (!(await devtoolsAvailable(number))) throw new Error(`No test session at ${browserUrl(number)}. Use --open <url>.`);
   const client = await ownedBrowser(number, await dedicatedBrowserPids(profile, number));
   client.ws.close();
 }
 
-async function extensions(number, update = false) {
-  const id = await createTarget(number, "chrome://extensions/");
+async function extensions(number, { update, getBrowser } = {}) {
+  const id = await createTarget(number, "chrome://extensions/", getBrowser);
   try {
     const page = await findTarget(number, t => t.id === id && t.url.startsWith("chrome://extensions/"), "extension settings");
     if (update) await evaluate(page, `new Promise((resolve, reject) => chrome.developerPrivate.autoUpdate(() => {
@@ -893,7 +925,7 @@ async function extensions(number, update = false) {
       })
     ))`);
   } finally {
-    await closeTargets(number, [id]);
+    await closeTargets(number, [id], getBrowser);
   }
 }
 
@@ -906,7 +938,7 @@ function requireExtensions(states) {
   if (issues.length) throw new Error(`${issues.join("; ")}. Run --close, then --open <url> to recheck the template and rebuild the project profile. Restore test installs and resume checks.`);
 }
 
-async function stylus(profile, number, source) {
+async function stylus(profile, number, { source, initialTargets, getBrowser }) {
   const id = STYLUS_IDS.find((candidate) => extensionManifest(profile, candidate));
   if (!id) throw new Error(`Stylus is missing from the test profile; check ${TEMPLATE_GUIDE}`);
   const origin = `chrome-extension://${id}/`;
@@ -923,7 +955,8 @@ async function stylus(profile, number, source) {
   const deadline = Date.now() + START_TIMEOUT;
   try {
     do {
-      const worker = (await targets(number)).find(t => t.type === "service_worker" && t.url === `${origin}sw.js`);
+      const worker = (await (initialTargets ?? targets(number))).find(t => t.type === "service_worker" && t.url === `${origin}sw.js`);
+      initialTargets = undefined;
       if (worker) {
         try {
           return await evaluate(worker, expression, 8000);
@@ -932,16 +965,12 @@ async function stylus(profile, number, source) {
           if (wake) throw error;
         }
       }
-      if (!wake) {
-        const {state} = (await extensions(number)).Stylus;
-        if (state !== "ENABLED") throw new Error(`Stylus: ${state}. Refresh the clean template first.`);
-        wake = await createTarget(number, `${origin}manage.html`);
-      }
+      if (!wake) wake = await createTarget(number, `${origin}manage.html`, getBrowser);
       await sleep(100);
     } while (Date.now() < deadline);
     throw new Error("Stylus service worker did not start. Check the extension in the test profile.");
   } finally {
-    if (wake) await closeTargets(number, [wake]);
+    if (wake) await closeTargets(number, [wake], getBrowser);
   }
 }
 
@@ -970,12 +999,7 @@ async function installTampermonkey(profile, number, url, reloadMatches = true) {
       button.click();
       return { installed: true };
     })()`;
-    let result = null;
-    for (let i = 0; i < 25; i++) {
-      result = await evaluate(target, expression, 5000);
-      if (result?.installed) break;
-      await sleep(200);
-    }
+    const result = await pollPage(target, expression, 25, result => result?.installed);
     if (result?.installed && reloadMatches) result.reloadedPages = rules ? await reloadUserscriptPages(number, rules) : [];
     return result;
   } finally {
@@ -997,76 +1021,106 @@ async function deleteTampermonkey(profile, number, name) {
         .find((el) => (el.querySelector("td.script_name span")?.innerText || text(el)).trim() === wanted);
       if (!row) return { deleted: false, reason: "script not found", scripts: Array.from(document.querySelectorAll("tr.scripttr")).map(text).filter(Boolean) };
       const control = Array.from(row.querySelectorAll("button,input,i,a,span"))
-        .find((el) => /delete|trash|remove/i.test(text(el)) || /delete|trash|remove/i.test(el.className || ""));
+        .find((el) => !el.closest("td.script_name") &&
+          (/delete|trash|remove/i.test(text(el)) || /delete|trash|remove/i.test(el.className || "")));
       if (!control) return { deleted: false, reason: "delete control not found", text: text(row).slice(0, 500) };
       control.click();
       return { deleted: true, name: wanted };
     })()`;
-    let result = null;
-    for (let i = 0; i < 25; i++) {
-      result = await evaluate(target, expression, 5000);
-      if (result?.deleted) break;
-      await sleep(200);
-    }
-    return result;
+    return await pollPage(target, expression, 25, result => result?.deleted);
   } finally {
     await closeTargets(number, [createdTarget, target?.id]);
   }
 }
 
-async function dashboardScripts(profile, number) {
+async function dashboardScripts(profile, number, getBrowser) {
   const id = tampermonkeyId(profile);
-  const createdTarget = await createTarget(number, `chrome-extension://${id}/options.html#nav=dashboard`);
+  const createdTarget = await createTarget(number, `chrome-extension://${id}/options.html#nav=dashboard`, getBrowser);
   try {
     const target = await findTarget(number, t => t.id === createdTarget, "Tampermonkey dashboard");
-    for (let i = 0; i < 20; i++) {
-      const scripts = await evaluate(target, `(() => {
-        const table = document.querySelector("table.scripttable");
-        if (!table) return null;
-        const scripts = [];
-        for (const row of table.querySelectorAll("tbody tr.scripttr")) {
-          const name = row.querySelector("td.script_name span")?.textContent.trim();
-          if (name && name !== "<New userscript>") {
-            scripts.push({ name, version: row.querySelector("td.script_version")?.textContent.trim() || null });
-          }
+    const expression = `(() => {
+      const table = document.querySelector("table.scripttable");
+      if (!table) return null;
+      const scripts = [];
+      for (const row of table.querySelectorAll("tbody tr.scripttr")) {
+        const name = row.querySelector("td.script_name span")?.textContent.trim();
+        if (name && name !== "<New userscript>") {
+          scripts.push({ name, version: row.querySelector("td.script_version")?.textContent.trim() || null });
         }
-        if (scripts.length) return scripts;
-        return table.innerText.includes("No script is installed") ? [] : null;
-      })()`);
-      if (Array.isArray(scripts)) return scripts.sort((a, b) => a.name.localeCompare(b.name));
-      await sleep(200);
-    }
-    return null;
+      }
+      if (scripts.length) return scripts;
+      return table.innerText.includes("No script is installed") ? [] : null;
+    })()`;
+    const scripts = await pollPage(target, expression, 20, Array.isArray);
+    return Array.isArray(scripts) ? scripts.sort((a, b) => a.name.localeCompare(b.name)) : null;
   } finally {
-    await closeTargets(number, [createdTarget]);
+    await closeTargets(number, [createdTarget], getBrowser);
   }
 }
 
-async function localViteDiagnostics(number) {
+async function localViteDiagnostics(list) {
   const out = [];
-  for (const target of await targets(number)) {
-    if (target.type !== "page" || !target.url?.startsWith("https://") || !target.webSocketDebuggerUrl) continue;
-    const resources = await evaluate(target, `(() => performance.getEntriesByType('resource').map((entry) => ({ url: entry.name, responseStatus: entry.responseStatus || 0 })))()`, 5000).catch(() => []);
-    if (!Array.isArray(resources)) continue;
-    const urls = resources.filter((entry) => LOCAL_VITE_RE.test(entry.url)).map((entry) => entry.url);
-    if (urls.length) out.push({ pageUrl: target.url, localViteUserscriptUrls: urls, failedLocalViteUserscriptRequests: resources.filter((entry) => LOCAL_VITE_RE.test(entry.url) && ![200, 304].includes(entry.responseStatus)) });
+  const expression = `(() => {
+    const localVite = ${LOCAL_VITE_RE};
+    return performance.getEntriesByType("resource")
+      .filter(entry => localVite.test(entry.name))
+      .map(entry => ({ url: entry.name, responseStatus: entry.responseStatus || 0 }));
+  })()`;
+  const pages = list.filter(t => t.type === "page" && t.url?.startsWith("https://") && t.webSocketDebuggerUrl);
+  const batchSize = 4;
+  for (let i = 0; i < pages.length; i += batchSize) {
+    const batch = pages.slice(i, i + batchSize);
+    const results = await Promise.all(batch.map(page => evaluate(page, expression).catch(() => [])));
+    for (const [index, resources] of results.entries()) {
+      if (!Array.isArray(resources) || !resources.length) continue;
+      out.push({
+        pageUrl: batch[index].url,
+        localViteUserscriptUrls: resources.map(entry => entry.url),
+        failedLocalViteUserscriptRequests: resources.filter(entry => ![200, 304].includes(entry.responseStatus)),
+      });
+    }
   }
   return out;
+}
+
+async function liveStatus(profile, number) {
+  let browser;
+  let connecting;
+  const getBrowser = async () => {
+    if (browser?.ws.readyState === WebSocket.OPEN) return browser;
+    connecting ??= dedicatedBrowserPids(profile, number).then(pids => ownedBrowser(number, pids));
+    try {
+      browser = await connecting;
+      return browser;
+    } finally {
+      connecting = undefined;
+    }
+  };
+  const tasks = [];
+  try {
+    const states = await extensions(number, { getBrowser });
+    const initialTargets = targets(number);
+    tasks.push(
+      states.Tampermonkey.state === "ENABLED" ? dashboardScripts(profile, number, getBrowser) : null,
+      states.Stylus.state === "ENABLED" ? stylus(profile, number, { initialTargets, getBrowser }) : null,
+      initialTargets.then(localViteDiagnostics),
+    );
+    const [scripts, styles, diagnostics] = await Promise.all(tasks);
+    return { states, scripts, styles, diagnostics };
+  } finally {
+    await Promise.allSettled(tasks);
+    browser?.ws.close();
+  }
 }
 
 async function status(chrome, profile, number, raw = true) {
   const prefs = preferences(profile);
   const setting = prefs.profile?.default_content_setting_values?.loopback_network;
   const active = await devtoolsAvailable(number);
-  if (active) await requireDevtools(number, profile);
-  const states = active ? await extensions(number) : null;
+  const { states, scripts, styles, diagnostics } = active ? await liveStatus(profile, number)
+    : { states: null, scripts: null, styles: null, diagnostics: [] };
   const stylusInstalled = states ? states.Stylus.state === "ENABLED" : extensionInstalled(profile, STYLUS_IDS);
   const tampermonkeyInstalled = states ? states.Tampermonkey.state === "ENABLED" : extensionInstalled(profile, TM_IDS);
-  const [scripts, styles, diagnostics] = await Promise.all([
-    active && tampermonkeyInstalled ? dashboardScripts(profile, number) : null,
-    active && stylusInstalled ? stylus(profile, number) : null,
-    active ? localViteDiagnostics(number) : [],
-  ]);
   if (!raw) {
     const result = { devtoolsAvailable: active, loopback: SETTING_LABELS[setting] ?? setting ?? null };
     if (!active) return { ...result, portFree: await portFree(number), profileExists: fs.existsSync(profile) };
@@ -1162,7 +1216,7 @@ async function refreshTemplate() {
   }
   await launchBrowser(chromePath(), profile, number, "chrome://extensions/", "--refresh-template");
   try {
-    const states = await extensions(number, true);
+    const states = await extensions(number, { update: true });
     const issues = extensionIssues(states);
     if (issues.length) {
       throw new Error(`${issues.join("; ")}. Ask the user to fix the clean template (${profile}) using ${TEMPLATE_GUIDE}. After Chrome closes, retry --open <url> from the project or --refresh-template for maintenance.`);
@@ -1304,7 +1358,7 @@ async function targetActions(profile, number, options, fresh) {
   if (options["--stylus-install"]) {
     const source = fs.readFileSync(expandHome(options["--stylus-install"]), "utf8");
     if (!source.includes("==UserStyle==")) throw new Error("Missing UserStyle metadata");
-    result.style = await stylus(profile, number, source);
+    result.style = await stylus(profile, number, { source });
   } else if (options["--tampermonkey-install"]) {
     const install = await installTampermonkey(profile, number, options["--tampermonkey-install"], false);
     if (!install.installed) throw new Error(`Tampermonkey: ${install.reason}`);
@@ -1359,10 +1413,14 @@ async function main() {
     if (!building) requireExtensions(result.extensions);
     return result;
   }
-  const fresh = args["--open"] && !(await devtoolsAvailable(number));
+  const active = await devtoolsAvailable(number);
+  const fresh = args["--open"] && !active;
   if (fresh) {
     await launchBrowser(chromePath(), profile, number, "chrome://newtab/", command);
-  } else await requireDevtools(number, profile);
+  } else {
+    if (!active) throw new Error(`No test session at ${browserUrl(number)}. Use --open <url>.`);
+    await requireDevtools(number, profile);
+  }
   const installUrl = args["--tampermonkey-install"];
   if (args["--open"] || args["--stylus-install"] || installUrl) requireExtensions(await extensions(number));
   if (command === "--tampermonkey-install") return installTampermonkey(profile, number, installUrl);
