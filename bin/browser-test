@@ -343,7 +343,7 @@ for line in subprocess.check_output(
         ):
             raise RuntimeError("Cannot rule out browser process")
         continue
-    if os.path.realpath(launch) != os.path.realpath(executable):
+    if not os.path.isabs(launch) or not os.path.samefile(launch, executable):
         raise ValueError("Executable identity changed")
     start = end
     while start < len(data) and data[start] == 0:
@@ -361,7 +361,7 @@ for line in subprocess.check_output(
             if (
                 not arg
                 or not os.path.isabs(os.fsdecode(arg))
-                or os.path.realpath(os.fsdecode(arg)) != os.path.realpath(executable)
+                or os.path.realpath(os.fsdecode(arg)) != os.path.realpath(launch)
             ):
                 raise ValueError("Ambiguous candidate argv0 or padding")
         elif re.match(rb"[A-Za-z_][A-Za-z0-9_]*=", arg):
