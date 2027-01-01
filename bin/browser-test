@@ -199,12 +199,9 @@ async function devtoolsAvailable(number) {
 }
 
 async function targets(number) {
-  try {
-    const data = await getJson(`${browserUrl(number)}/json/list`);
-    return Array.isArray(data) ? data : [];
-  } catch {
-    return [];
-  }
+  const data = await getJson(`${browserUrl(number)}/json/list`);
+  if (!Array.isArray(data)) throw new Error("Invalid DevTools target list");
+  return data;
 }
 
 function portFree(number) {
@@ -732,7 +729,11 @@ async function closeTargets(number, ids, getBrowser) {
 async function findTarget(number, match, description, timeout = 5000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
-    const found = (await targets(number)).find(t => t.type === "page" && t.webSocketDebuggerUrl && match(t));
+    const list = await targets(number).catch(error => {
+      if (Date.now() >= deadline) throw error;
+      return [];
+    });
+    const found = list.find(t => t.type === "page" && t.webSocketDebuggerUrl && match(t));
     if (found) return found;
     await sleep(100);
   }
@@ -1325,13 +1326,20 @@ async function webPage(number, options, fresh) {
   const matches = pages.filter(t => t.url === url);
   if (matches.length === 1) return matches[0];
   if (pages.length > 1) throw new Error("Multiple web tabs; select --target from --pages");
-  if (!pages.length) {
-    if (!url) throw new Error("No web tab. Use --open <url>.");
-    const id = await createTarget(number, url);
-    return findTarget(number, t => t.id === id && /^https?:/.test(t.url), "web page", START_TIMEOUT);
-  }
+  if (!pages.length && !url) throw new Error("No web tab. Use --open <url>.");
   if (url) options["--navigate"] = url;
   return pages[0];
+}
+
+async function newPageClient(number) {
+  const id = await createTarget(number, "about:blank");
+  try {
+    const target = await findTarget(number, t => t.id === id, "web page", START_TIMEOUT);
+    return await cdp(target.webSocketDebuggerUrl);
+  } catch (error) {
+    await closeTargets(number, [id]);
+    throw error;
+  }
 }
 
 async function ready(client, selector) {
@@ -1351,8 +1359,8 @@ async function ready(client, selector) {
 async function targetActions(profile, number, options, fresh) {
   const id = options["--target"];
   const target = id ? (await targets(number)).find(t => t.id === id && t.webSocketDebuggerUrl) : await webPage(number, options, fresh);
-  if (!target) throw new Error(`Inspectable target not found: ${id}`);
-  const page = target.type === "page";
+  if (id && !target) throw new Error(`Inspectable target not found: ${id}`);
+  const page = !id || target.type === "page";
   if (!page && ["--navigate", "--reload", "--screenshot", "--wait", "--css", "--stylus-install", "--tampermonkey-install"].some(k => options[k])) throw new Error("This action requires a page");
   const result = id ? { target: id } : {};
   if (options["--stylus-install"]) {
@@ -1365,7 +1373,7 @@ async function targetActions(profile, number, options, fresh) {
     result.installed = true;
   }
   if ((result.style || result.installed) && !options["--navigate"]) options["--reload"] = true;
-  const client = await cdp(target.webSocketDebuggerUrl);
+  const client = target ? await cdp(target.webSocketDebuggerUrl) : await newPageClient(number);
   try {
     if (options["--inspect"]) result.inspection = await inspect(client, options);
     else if (options["--navigate"] || options["--reload"]) {
